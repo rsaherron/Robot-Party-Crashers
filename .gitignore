@@ -1,0 +1,15 @@
+# Project-local portable toolchain & dependencies
+.tools/
+node_modules/
+
+# Build & test outputs
+dist/
+.vite/
+coverage/
+
+# Local environment & OS files
+.env
+.env.*.local
+*.local
+.DS_Store
+Thumbs.db
