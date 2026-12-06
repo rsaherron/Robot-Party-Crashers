@@ -1,10 +1,13 @@
-import { REGISTERS_PER_TURN, type Command } from '../engine/types';
+import { useEffect, useState } from 'react';
+import { DEFAULT_REGISTERS_PER_TURN, type Command } from '../engine/types';
 import type { TurnPhase } from '../net/protocol';
 
 export interface CommandQueueProps {
   commands: Command[];
+  registerCount?: number;
   lockedIn: boolean;
   phase: TurnPhase;
+  turnTimerEndsAt?: number | null;
   robotName?: string;
   robotColor?: string;
   onAppend: (cmd: Command) => void;
@@ -64,10 +67,19 @@ const COMMAND_BY_TYPE: Record<Command, CommandMeta> = {
   WAIT: COMMAND_PALETTE[3],
 };
 
+function computeRemainingSeconds(endsAt: number | null | undefined): number | null {
+  if (endsAt === null || endsAt === undefined) {
+    return null;
+  }
+  return Math.max(0, Math.ceil((endsAt - Date.now()) / 1000));
+}
+
 export function CommandQueue({
   commands,
+  registerCount = DEFAULT_REGISTERS_PER_TURN,
   lockedIn,
   phase,
+  turnTimerEndsAt = null,
   robotName,
   robotColor,
   onAppend,
@@ -76,36 +88,96 @@ export function CommandQueue({
   onLockIn,
   onUnlock,
 }: CommandQueueProps) {
+  const slotCount = Math.max(3, Math.min(5, Math.trunc(registerCount)));
   const isResolving = phase === 'RESOLVING';
   const canEdit = phase === 'PLANNING' && !lockedIn;
-  const isQueueFull = commands.length >= REGISTERS_PER_TURN;
-  const canLockIn = canEdit && commands.length === REGISTERS_PER_TURN;
+  const isQueueFull = commands.length >= slotCount;
+  const canLockIn = canEdit && commands.length === slotCount;
+
+  const [remainingSeconds, setRemainingSeconds] = useState<number | null>(() =>
+    phase === 'PLANNING' ? computeRemainingSeconds(turnTimerEndsAt) : null,
+  );
+
+  useEffect(() => {
+    if (turnTimerEndsAt === null || turnTimerEndsAt === undefined || phase !== 'PLANNING') {
+      setRemainingSeconds(null);
+      return;
+    }
+
+    const updateTimer = () => {
+      setRemainingSeconds(computeRemainingSeconds(turnTimerEndsAt));
+    };
+
+    updateTimer();
+    const intervalId = window.setInterval(updateTimer, 250);
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [turnTimerEndsAt, phase]);
+
+  const showTimer =
+    turnTimerEndsAt !== null &&
+    turnTimerEndsAt !== undefined &&
+    phase === 'PLANNING' &&
+    remainingSeconds !== null;
+
+  const isUrgent = remainingSeconds !== null && remainingSeconds <= 8;
+  const isCritical = remainingSeconds !== null && remainingSeconds <= 3;
 
   return (
     <div className="w-full rounded-2xl border border-slate-700/80 bg-slate-900/90 p-4 shadow-xl flex flex-col gap-4">
-      {/* Optional Robot Header */}
-      {robotName && (
-        <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
-          <div className="flex items-center gap-2.5">
-            {robotColor && (
+      {/* Header with optional Robot Name and Live Hurry-Up Timer */}
+      {(robotName || showTimer) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
+          {robotName ? (
+            <div className="flex items-center gap-2.5">
+              {robotColor && (
+                <span
+                  style={{ backgroundColor: robotColor }}
+                  className="inline-block h-3.5 w-3.5 rounded-sm ring-1 ring-white/30"
+                />
+              )}
+              <span className="text-sm font-bold text-slate-100">
+                {robotName} Program
+              </span>
+            </div>
+          ) : (
+            <span className="text-xs font-mono uppercase tracking-wider text-slate-400">
+              Command Registers
+            </span>
+          )}
+
+          <div className="flex items-center gap-2">
+            {showTimer && (
               <span
-                style={{ backgroundColor: robotColor }}
-                className="inline-block h-3.5 w-3.5 rounded-sm ring-1 ring-white/30"
-              />
+                data-testid="turn-timer"
+                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-mono font-bold transition ${
+                  isCritical
+                    ? 'border-rose-500/80 bg-rose-500/20 text-rose-200 animate-pulse'
+                    : isUrgent
+                      ? 'border-amber-500/80 bg-amber-500/20 text-amber-200 animate-pulse'
+                      : 'border-cyan-500/40 bg-cyan-500/10 text-cyan-200'
+                }`}
+              >
+                <span>⏱</span>
+                <span>{remainingSeconds}s</span>
+              </span>
             )}
-            <span className="text-sm font-bold text-slate-100">
-              {robotName} Program
+            <span className="text-xs font-mono text-slate-400">
+              {commands.length}/{slotCount} queued
             </span>
           </div>
-          <span className="text-xs font-mono text-slate-400">
-            {commands.length}/{REGISTERS_PER_TURN} queued
-          </span>
         </div>
       )}
 
-      {/* 3 Numbered Register Slots */}
-      <div className="grid grid-cols-3 gap-2.5">
-        {Array.from({ length: REGISTERS_PER_TURN }, (_, idx) => {
+      {/* 3–5 Numbered Register Slots */}
+      <div
+        className="grid gap-2"
+        style={{
+          gridTemplateColumns: `repeat(${slotCount}, minmax(0, 1fr))`,
+        }}
+      >
+        {Array.from({ length: slotCount }, (_, idx) => {
           const queuedCmd = commands[idx];
           const meta = queuedCmd ? COMMAND_BY_TYPE[queuedCmd] : null;
           const slotRemovable = Boolean(meta) && canEdit;
@@ -125,7 +197,7 @@ export function CommandQueue({
                   ? `Step ${idx + 1}: ${meta.shortLabel}${slotRemovable ? ' (tap to remove)' : ''}`
                   : `Step ${idx + 1}: Empty`
               }
-              className={`min-h-[76px] rounded-xl border p-2.5 flex flex-col items-center justify-center gap-1 transition touch-manipulation ${
+              className={`min-h-[76px] rounded-xl border p-2 flex flex-col items-center justify-center gap-1 transition touch-manipulation ${
                 meta
                   ? slotRemovable
                     ? 'border-cyan-400/50 bg-slate-800/90 hover:border-rose-400/70 hover:bg-rose-950/30 cursor-pointer'
@@ -141,7 +213,7 @@ export function CommandQueue({
                   <span className="text-2xl leading-none font-bold text-white">
                     {meta.icon}
                   </span>
-                  <span className="text-[11px] font-bold tracking-wide text-slate-200">
+                  <span className="text-[10px] sm:text-[11px] font-bold tracking-wide text-slate-200 truncate max-w-full">
                     {meta.shortLabel}
                   </span>
                 </>
@@ -181,6 +253,7 @@ export function CommandQueue({
                 <button
                   key={item.command}
                   type="button"
+                  data-command={item.command}
                   disabled={disabled}
                   onClick={() => onAppend(item.command)}
                   className={`min-h-[60px] rounded-xl border px-3 py-3 flex items-center justify-center gap-2 font-bold text-sm tracking-wide transition touch-manipulation ${
@@ -221,7 +294,7 @@ export function CommandQueue({
                   : 'bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed'
               }`}
             >
-              Lock In ({commands.length}/{REGISTERS_PER_TURN})
+              Lock In ({commands.length}/{slotCount})
             </button>
           </div>
         </>

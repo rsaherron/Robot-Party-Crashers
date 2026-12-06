@@ -1,3 +1,4 @@
+import type { MatchPhase } from '../engine/types';
 import type { TransportMode } from '../net/protocol';
 
 export interface ConnectionBadgeProps {
@@ -6,6 +7,9 @@ export interface ConnectionBadgeProps {
   transport: TransportMode;
   status: 'idle' | 'hosting' | 'connecting' | 'connected' | 'reconnecting';
   peerCount: number;
+  matchPhase: MatchPhase;
+  round: number;
+  totalRounds: number;
   turn: number;
   stateHash: string;
   onReconnect?: () => void;
@@ -48,6 +52,9 @@ export function ConnectionBadge({
   transport,
   status,
   peerCount,
+  matchPhase,
+  round,
+  totalRounds,
   turn,
   stateHash,
   onReconnect,
@@ -55,6 +62,10 @@ export function ConnectionBadge({
   const cfg = STATUS_CONFIG[status];
   const transportLabel = transport.toUpperCase();
   const shortHash = stateHash.slice(0, 8);
+  const progressLabel =
+    matchPhase === 'LOBBY'
+      ? `Lobby · #${shortHash}`
+      : `R${round}/${totalRounds} · T${turn} · #${shortHash}`;
 
   return (
     <div
@@ -70,10 +81,8 @@ export function ConnectionBadge({
 
       <span className="text-slate-500">·</span>
 
-      {/* Room + Peer Count + Transport */}
-      <span className="font-mono text-[11px] text-slate-200">
-        {roomCode}
-      </span>
+      {/* Room + Transport + Peer Count */}
+      <span className="font-mono text-[11px] text-slate-200">{roomCode}</span>
 
       <span className="rounded bg-slate-800/90 px-1.5 py-0.5 text-[10px] font-mono uppercase tracking-wider text-slate-300">
         {transportLabel}
@@ -85,9 +94,9 @@ export function ConnectionBadge({
 
       <span className="text-slate-500">·</span>
 
-      {/* Turn + Hash */}
+      {/* Phase/Round/Turn + Hash */}
       <span className="font-mono text-[11px] text-slate-300">
-        Turn {turn} · #{shortHash}
+        {progressLabel}
       </span>
 
       {/* Reconnect button for non-host clients */}

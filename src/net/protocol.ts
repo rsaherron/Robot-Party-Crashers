@@ -1,4 +1,9 @@
-import type { CommandQueue, GameState, TurnPayload } from '../engine/types';
+import type {
+  BotIconId,
+  CommandQueue,
+  GameState,
+  TurnPayload,
+} from '../engine/types';
 
 export type TransportMode = 'mqtt' | 'nostr';
 
@@ -21,6 +26,7 @@ export interface RoomSnapshot {
   phase: TurnPhase;
   seats: Record<string, SeatMeta>;
   stateHash: string;
+  turnTimerEndsAt: number | null;
 }
 
 export type ClientMessage =
@@ -42,9 +48,18 @@ export type ClientMessage =
       seatId: string;
     }
   | {
+      type: 'UPDATE_PROFILE';
+      clientId: string;
+      robotId: string;
+      name?: string;
+      color?: string;
+      iconId?: BotIconId;
+    }
+  | {
       type: 'SUBMIT_COMMANDS';
       clientId: string;
       robotId: string;
+      round: number;
       turn: number;
       commands: CommandQueue;
     }
@@ -52,6 +67,7 @@ export type ClientMessage =
       type: 'UNLOCK_COMMANDS';
       clientId: string;
       robotId: string;
+      round: number;
       turn: number;
     }
   | {

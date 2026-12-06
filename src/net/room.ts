@@ -7,18 +7,27 @@ import {
   type Unsubscribe,
 } from 'trystero';
 import {
+  BOT_PRESETS,
   SEAT_IDS,
-  SPAWN_PRESETS,
   addRobotToState,
+  createDefaultMatchConfig,
   createInitialState,
   hashGameState,
   removeRobotFromState,
   resolveTurn,
+  returnToLobby as returnEngineToLobby,
+  startMatch as startEngineMatch,
+  startNextRound as startEngineNextRound,
+  updateMatchConfig,
+  updateRobotProfile,
 } from '../engine/simulate';
 import {
-  REGISTERS_PER_TURN,
+  MAX_SEATS,
+  type Command,
   type CommandQueue,
   type GameState,
+  type MatchConfig,
+  type RobotProfilePatch,
   type TurnPayload,
 } from '../engine/types';
 import type {
@@ -58,6 +67,45 @@ function openTrysteroRoom(roomCode: string, transport: TransportMode): Room {
     : joinMqttRoom(config, roomId);
 }
 
+const VALID_COMMANDS = new Set<Command>([
+  'FORWARD',
+  'TURN_LEFT',
+  'TURN_RIGHT',
+  'WAIT',
+]);
+
+function generateMatchSeed(): number {
+  try {
+    if (
+      typeof crypto !== 'undefined' &&
+      typeof crypto.getRandomValues === 'function'
+    ) {
+      const buf = new Uint32Array(1);
+      crypto.getRandomValues(buf);
+      return buf[0] >>> 0;
+    }
+  } catch {
+    // Fall back to timestamp-based integer seed if crypto is unavailable.
+  }
+  return Math.floor(Date.now() % 0xffffffff) >>> 0;
+}
+
+function normalizeCommandQueue(
+  commands: readonly Command[],
+  registersPerTurn: number,
+): CommandQueue {
+  const normalized: CommandQueue = [];
+  for (let i = 0; i < registersPerTurn; i += 1) {
+    const cmd = commands[i];
+    normalized.push(cmd && VALID_COMMANDS.has(cmd) ? cmd : 'WAIT');
+  }
+  return normalized;
+}
+
+function createWaitQueue(registersPerTurn: number): CommandQueue {
+  return Array.from({ length: registersPerTurn }, () => 'WAIT');
+}
+
 function isValidSeatId(seatId: string): boolean {
   return (SEAT_IDS as readonly string[]).includes(seatId);
 }
@@ -85,10 +133,25 @@ export interface HostRoomHandle {
   submitLocalCommands: (
     clientId: string,
     robotId: string,
+    round: number,
     turn: number,
     commands: CommandQueue,
   ) => boolean;
-  unlockLocalCommands: (clientId: string, robotId: string, turn: number) => boolean;
+  unlockLocalCommands: (
+    clientId: string,
+    robotId: string,
+    round: number,
+    turn: number,
+  ) => boolean;
+  updateLocalProfile: (
+    clientId: string,
+    robotId: string,
+    profile: RobotProfilePatch,
+  ) => boolean;
+  updateConfig: (partial: Partial<MatchConfig>) => void;
+  startMatch: () => void;
+  startNextRound: () => void;
+  returnToLobby: () => void;
   removeSeat: (seatId: string) => boolean;
   resetMatch: () => void;
   getSnapshot: () => RoomSnapshot;
@@ -105,11 +168,16 @@ export function createHostRoom(options: CreateHostRoomOptions): HostRoomHandle {
   const h2cAction = room.makeAction<JsonValue>('rpc-h2c');
 
   let destroyed = false;
-  let gameState: GameState = createInitialState([]);
+  let gameState: GameState = createInitialState(
+    [],
+    createDefaultMatchConfig(generateMatchSeed()),
+  );
   let phase: TurnPhase = 'PLANNING';
   let seats: Record<string, SeatMeta> = {};
   let pendingCommandsByRobotId: Record<string, CommandQueue> = {};
   let stateHash = hashGameState(gameState);
+  let turnTimerEndsAt: number | null = null;
+  let hurryUpTimer: ReturnType<typeof setTimeout> | null = null;
   let resolveTimer: ReturnType<typeof setTimeout> | null = null;
 
   const getSnapshot = (): RoomSnapshot => ({
@@ -118,6 +186,7 @@ export function createHostRoom(options: CreateHostRoomOptions): HostRoomHandle {
     phase,
     seats: cloneSeats(seats),
     stateHash,
+    turnTimerEndsAt,
   });
 
   const sendToPeer = (peerId: string, msg: HostMessage): void => {
@@ -143,6 +212,37 @@ export function createHostRoom(options: CreateHostRoomOptions): HostRoomHandle {
     return snapshot;
   };
 
+  const clearHurryUpTimer = (): void => {
+    if (hurryUpTimer !== null) {
+      clearTimeout(hurryUpTimer);
+      hurryUpTimer = null;
+    }
+    turnTimerEndsAt = null;
+  };
+
+  const clearResolveTimer = (): void => {
+    if (resolveTimer !== null) {
+      clearTimeout(resolveTimer);
+      resolveTimer = null;
+    }
+  };
+
+  const clearAllLocksAndTimers = (): void => {
+    clearResolveTimer();
+    clearHurryUpTimer();
+    pendingCommandsByRobotId = {};
+    for (const seatId of Object.keys(seats)) {
+      seats[seatId] = {
+        ...seats[seatId],
+        lockedIn: false,
+      };
+    }
+    phase = 'PLANNING';
+  };
+
+  const getAliveSeatIds = (): string[] =>
+    gameState.seatOrder.filter((id) => Boolean(gameState.robots[id]?.alive));
+
   const findNextOpenSeat = (): string | null => {
     for (const seatId of SEAT_IDS) {
       if (!seats[seatId]) {
@@ -157,39 +257,34 @@ export function createHostRoom(options: CreateHostRoomOptions): HostRoomHandle {
     clientId: string,
     peerId: string | null,
   ): void => {
+    if (!gameState.robots[seatId]) {
+      gameState = addRobotToState(gameState, seatId);
+    }
     seats[seatId] = {
       robotId: seatId,
       ownerClientId: clientId,
       ownerPeerId: peerId,
       connected: true,
       lockedIn: false,
-      playerLabel: SPAWN_PRESETS[seatId]?.name ?? seatId.toUpperCase(),
+      playerLabel:
+        gameState.robots[seatId]?.name ??
+        BOT_PRESETS[seatId]?.name ??
+        seatId.toUpperCase(),
     };
-    if (!gameState.robots[seatId]) {
-      gameState = addRobotToState(gameState, seatId);
-    }
     stateHash = hashGameState(gameState);
   };
 
-  const maybeResolveTurn = (): void => {
-    if (destroyed || phase !== 'PLANNING') return;
-    const activeSeatIds = Object.keys(seats);
-    if (activeSeatIds.length === 0) return;
-
-    const allLockedIn = activeSeatIds.every((seatId) => seats[seatId]?.lockedIn === true);
-    if (!allLockedIn) return;
-
-    const commandsToResolve: Record<string, CommandQueue> = {};
-    for (const seatId of activeSeatIds) {
-      const queued = pendingCommandsByRobotId[seatId];
-      if (!queued) return;
-      commandsToResolve[seatId] = [...queued] as CommandQueue;
+  const executeTurn = (commandsToResolve: Record<string, CommandQueue>): void => {
+    if (destroyed || phase !== 'PLANNING' || gameState.matchPhase !== 'PLAYING') {
+      return;
     }
 
+    clearHurryUpTimer();
     const resolution = resolveTurn(gameState, commandsToResolve);
     phase = 'RESOLVING';
 
     const payload: TurnPayload = {
+      round: gameState.round,
       turn: gameState.turn,
       commandsByRobotId: commandsToResolve,
       expectedHash: resolution.finalHash,
@@ -199,12 +294,12 @@ export function createHostRoom(options: CreateHostRoomOptions): HostRoomHandle {
     options.onTurnBundle(payload);
     options.onSnapshot(getSnapshot());
 
-    if (resolveTimer !== null) {
-      clearTimeout(resolveTimer);
-    }
+    clearResolveTimer();
 
-    const resolveDurationMs =
-      REGISTERS_PER_TURN * TURN_STEP_DURATION_MS + TURN_RESOLVE_BUFFER_MS;
+    const resolveDurationMs = Math.max(
+      TURN_RESOLVE_BUFFER_MS,
+      resolution.frames.length * TURN_STEP_DURATION_MS + TURN_RESOLVE_BUFFER_MS,
+    );
 
     resolveTimer = setTimeout(() => {
       resolveTimer = null;
@@ -225,9 +320,92 @@ export function createHostRoom(options: CreateHostRoomOptions): HostRoomHandle {
       gameState = nextState;
       pendingCommandsByRobotId = {};
       phase = 'PLANNING';
+      clearHurryUpTimer();
       stateHash = hashGameState(gameState);
       broadcastSnapshot();
     }, resolveDurationMs);
+  };
+
+  const maybeResolveTurn = (): void => {
+    if (destroyed || phase !== 'PLANNING' || gameState.matchPhase !== 'PLAYING') {
+      return;
+    }
+
+    const aliveSeatIds = getAliveSeatIds();
+    if (aliveSeatIds.length === 0) return;
+
+    const allLockedIn = aliveSeatIds.every((seatId) => seats[seatId]?.lockedIn === true);
+    if (!allLockedIn) return;
+
+    const registersPerTurn = gameState.config.registersPerTurn;
+    const commandsToResolve: Record<string, CommandQueue> = {};
+    for (const seatId of aliveSeatIds) {
+      const queued = pendingCommandsByRobotId[seatId];
+      if (!queued) return;
+      commandsToResolve[seatId] = normalizeCommandQueue(queued, registersPerTurn);
+    }
+
+    executeTurn(commandsToResolve);
+  };
+
+  const syncHurryUpTimer = (): void => {
+    if (
+      destroyed ||
+      phase !== 'PLANNING' ||
+      gameState.matchPhase !== 'PLAYING' ||
+      gameState.config.turnTimerSeconds <= 0
+    ) {
+      clearHurryUpTimer();
+      return;
+    }
+
+    const aliveSeatIds = getAliveSeatIds();
+    const lockedCount = aliveSeatIds.filter((id) => seats[id]?.lockedIn === true).length;
+    const unlockedCount = aliveSeatIds.length - lockedCount;
+
+    if (lockedCount >= 1 && unlockedCount >= 1) {
+      if (turnTimerEndsAt === null) {
+        const timerRound = gameState.round;
+        const timerTurn = gameState.turn;
+        const durationMs = gameState.config.turnTimerSeconds * 1000;
+        turnTimerEndsAt = Date.now() + durationMs;
+        hurryUpTimer = setTimeout(() => {
+          hurryUpTimer = null;
+          if (
+            destroyed ||
+            phase !== 'PLANNING' ||
+            gameState.matchPhase !== 'PLAYING' ||
+            gameState.round !== timerRound ||
+            gameState.turn !== timerTurn
+          ) {
+            turnTimerEndsAt = null;
+            return;
+          }
+
+          turnTimerEndsAt = null;
+          const currentAliveIds = getAliveSeatIds();
+          if (currentAliveIds.length === 0) return;
+
+          const registersPerTurn = gameState.config.registersPerTurn;
+          for (const seatId of currentAliveIds) {
+            if (!seats[seatId]?.lockedIn || !pendingCommandsByRobotId[seatId]) {
+              pendingCommandsByRobotId[seatId] = createWaitQueue(registersPerTurn);
+              if (seats[seatId]) {
+                seats[seatId] = {
+                  ...seats[seatId],
+                  lockedIn: true,
+                };
+              }
+            }
+          }
+
+          maybeResolveTurn();
+        }, durationMs);
+      }
+      return;
+    }
+
+    clearHurryUpTimer();
   };
 
   const handleHello = (
@@ -280,7 +458,7 @@ export function createHostRoom(options: CreateHostRoomOptions): HostRoomHandle {
       sendToPeer(peerId, {
         type: 'SEAT_ERROR',
         clientId: msg.clientId,
-        reason: 'Room is full (4/4 seats occupied).',
+        reason: `Room is full (${MAX_SEATS}/${MAX_SEATS} seats occupied).`,
       });
     }
   };
@@ -306,7 +484,10 @@ export function createHostRoom(options: CreateHostRoomOptions): HostRoomHandle {
     } else {
       targetSeatId = findNextOpenSeat();
       if (!targetSeatId) {
-        return { seatId: null, error: 'Room is full (4/4 seats occupied).' };
+        return {
+          seatId: null,
+          error: `Room is full (${MAX_SEATS}/${MAX_SEATS} seats occupied).`,
+        };
       }
     }
 
@@ -334,30 +515,65 @@ export function createHostRoom(options: CreateHostRoomOptions): HostRoomHandle {
     delete pendingCommandsByRobotId[seatId];
     gameState = removeRobotFromState(gameState, seatId);
     stateHash = hashGameState(gameState);
+    syncHurryUpTimer();
     broadcastSnapshot();
     maybeResolveTurn();
+    return true;
+  };
+
+  const updateProfileInternal = (
+    clientId: string,
+    robotId: string,
+    profile: RobotProfilePatch,
+  ): boolean => {
+    if (destroyed || phase !== 'PLANNING' || gameState.matchPhase !== 'LOBBY') {
+      return false;
+    }
+    const seat = seats[robotId];
+    if (!seat || seat.ownerClientId !== clientId || !gameState.robots[robotId]) {
+      return false;
+    }
+
+    gameState = updateRobotProfile(gameState, robotId, profile);
+    const updatedRobot = gameState.robots[robotId];
+    if (updatedRobot) {
+      seats[robotId] = {
+        ...seat,
+        playerLabel: updatedRobot.name,
+      };
+    }
+    stateHash = hashGameState(gameState);
+    broadcastSnapshot();
     return true;
   };
 
   const submitCommandsInternal = (
     clientId: string,
     robotId: string,
+    round: number,
     turn: number,
     commands: CommandQueue,
   ): boolean => {
-    if (phase !== 'PLANNING') return false;
-    if (turn !== gameState.turn) return false;
+    if (destroyed || phase !== 'PLANNING' || gameState.matchPhase !== 'PLAYING') {
+      return false;
+    }
+    if (round !== gameState.round || turn !== gameState.turn) return false;
 
     const seat = seats[robotId];
     if (!seat || seat.ownerClientId !== clientId) return false;
-    if (!Array.isArray(commands) || commands.length !== REGISTERS_PER_TURN) return false;
+    if (gameState.robots[robotId]?.alive !== true) return false;
+    if (!Array.isArray(commands)) return false;
 
-    pendingCommandsByRobotId[robotId] = [...commands] as CommandQueue;
+    pendingCommandsByRobotId[robotId] = normalizeCommandQueue(
+      commands,
+      gameState.config.registersPerTurn,
+    );
     seats[robotId] = {
       ...seat,
       lockedIn: true,
     };
 
+    syncHurryUpTimer();
     broadcastSnapshot();
     maybeResolveTurn();
     return true;
@@ -366,21 +582,34 @@ export function createHostRoom(options: CreateHostRoomOptions): HostRoomHandle {
   const unlockCommandsInternal = (
     clientId: string,
     robotId: string,
+    round: number,
     turn: number,
   ): boolean => {
-    if (phase !== 'PLANNING') return false;
-    if (turn !== gameState.turn) return false;
+    if (destroyed || phase !== 'PLANNING' || gameState.matchPhase !== 'PLAYING') {
+      return false;
+    }
+    if (round !== gameState.round || turn !== gameState.turn) return false;
 
     const seat = seats[robotId];
     if (!seat || seat.ownerClientId !== clientId) return false;
+    if (gameState.robots[robotId]?.alive !== true) return false;
 
     delete pendingCommandsByRobotId[robotId];
     seats[robotId] = {
       ...seat,
       lockedIn: false,
     };
+    syncHurryUpTimer();
     broadcastSnapshot();
     return true;
+  };
+
+  const returnToLobbyInternal = (): void => {
+    if (destroyed) return;
+    clearAllLocksAndTimers();
+    gameState = returnEngineToLobby(gameState);
+    stateHash = hashGameState(gameState);
+    broadcastSnapshot();
   };
 
   const unsubscribers: Unsubscribe[] = [];
@@ -416,10 +645,22 @@ export function createHostRoom(options: CreateHostRoomOptions): HostRoomHandle {
             });
           }
           break;
+        case 'UPDATE_PROFILE': {
+          const updated = updateProfileInternal(msg.clientId, msg.robotId, {
+            name: msg.name,
+            color: msg.color,
+            iconId: msg.iconId,
+          });
+          if (!updated) {
+            sendToPeer(peerId, { type: 'STATE_SNAPSHOT', snapshot: getSnapshot() });
+          }
+          break;
+        }
         case 'SUBMIT_COMMANDS': {
           const accepted = submitCommandsInternal(
             msg.clientId,
             msg.robotId,
+            msg.round,
             msg.turn,
             msg.commands,
           );
@@ -429,7 +670,12 @@ export function createHostRoom(options: CreateHostRoomOptions): HostRoomHandle {
           break;
         }
         case 'UNLOCK_COMMANDS': {
-          const unlocked = unlockCommandsInternal(msg.clientId, msg.robotId, msg.turn);
+          const unlocked = unlockCommandsInternal(
+            msg.clientId,
+            msg.robotId,
+            msg.round,
+            msg.turn,
+          );
           if (!unlocked) {
             sendToPeer(peerId, { type: 'STATE_SNAPSHOT', snapshot: getSnapshot() });
           }
@@ -488,47 +734,59 @@ export function createHostRoom(options: CreateHostRoomOptions): HostRoomHandle {
     claimLocalSeat: (clientId, seatId) =>
       claimSeatInternal(clientId, null, seatId).seatId,
     releaseLocalSeat: (clientId, seatId) => releaseSeatInternal(clientId, seatId),
-    submitLocalCommands: (clientId, robotId, turn, commands) =>
-      submitCommandsInternal(clientId, robotId, turn, commands),
-    unlockLocalCommands: (clientId, robotId, turn) =>
-      unlockCommandsInternal(clientId, robotId, turn),
+    submitLocalCommands: (clientId, robotId, round, turn, commands) =>
+      submitCommandsInternal(clientId, robotId, round, turn, commands),
+    unlockLocalCommands: (clientId, robotId, round, turn) =>
+      unlockCommandsInternal(clientId, robotId, round, turn),
+    updateLocalProfile: (clientId, robotId, profile) =>
+      updateProfileInternal(clientId, robotId, profile),
+    updateConfig: (partial) => {
+      if (
+        destroyed ||
+        phase !== 'PLANNING' ||
+        (gameState.matchPhase !== 'LOBBY' && gameState.matchPhase !== 'MATCH_OVER')
+      ) {
+        return;
+      }
+      gameState = updateMatchConfig(gameState, partial);
+      stateHash = hashGameState(gameState);
+      broadcastSnapshot();
+    },
+    startMatch: () => {
+      if (destroyed || phase !== 'PLANNING') return;
+      clearAllLocksAndTimers();
+      gameState = startEngineMatch(gameState, generateMatchSeed());
+      stateHash = hashGameState(gameState);
+      broadcastSnapshot();
+    },
+    startNextRound: () => {
+      if (destroyed || phase !== 'PLANNING' || gameState.matchPhase !== 'ROUND_OVER') {
+        return;
+      }
+      clearAllLocksAndTimers();
+      gameState = startEngineNextRound(gameState);
+      stateHash = hashGameState(gameState);
+      broadcastSnapshot();
+    },
+    returnToLobby: returnToLobbyInternal,
     removeSeat: (seatId) => {
       if (destroyed || phase !== 'PLANNING' || !seats[seatId]) return false;
       delete seats[seatId];
       delete pendingCommandsByRobotId[seatId];
       gameState = removeRobotFromState(gameState, seatId);
       stateHash = hashGameState(gameState);
+      syncHurryUpTimer();
       broadcastSnapshot();
       maybeResolveTurn();
       return true;
     },
-    resetMatch: () => {
-      if (destroyed) return;
-      if (resolveTimer !== null) {
-        clearTimeout(resolveTimer);
-        resolveTimer = null;
-      }
-      const activeSeatIds = Object.keys(seats);
-      for (const seatId of activeSeatIds) {
-        seats[seatId] = {
-          ...seats[seatId],
-          lockedIn: false,
-        };
-      }
-      pendingCommandsByRobotId = {};
-      phase = 'PLANNING';
-      gameState = createInitialState(activeSeatIds);
-      stateHash = hashGameState(gameState);
-      broadcastSnapshot();
-    },
+    resetMatch: returnToLobbyInternal,
     getSnapshot,
     destroy: async () => {
       if (destroyed) return;
       destroyed = true;
-      if (resolveTimer !== null) {
-        clearTimeout(resolveTimer);
-        resolveTimer = null;
-      }
+      clearResolveTimer();
+      clearHurryUpTimer();
       for (const unsub of unsubscribers) {
         try {
           unsub();
@@ -563,8 +821,14 @@ export interface ClientRoomHandle {
   updateRequestedSeatIds: (seatIds: string[]) => void;
   claimSeat: (seatId?: string) => void;
   releaseSeat: (seatId: string) => void;
-  submitCommands: (robotId: string, turn: number, commands: CommandQueue) => void;
-  unlockCommands: (robotId: string, turn: number) => void;
+  updateProfile: (robotId: string, profile: RobotProfilePatch) => void;
+  submitCommands: (
+    robotId: string,
+    round: number,
+    turn: number,
+    commands: CommandQueue,
+  ) => void;
+  unlockCommands: (robotId: string, round: number, turn: number) => void;
   requestSnapshot: () => void;
   forceReconnect: () => Promise<void>;
   destroy: () => Promise<void>;
@@ -841,20 +1105,32 @@ export function createClientRoom(options: CreateClientRoomOptions): ClientRoomHa
         seatId,
       });
     },
-    submitCommands: (robotId, turn, commands) => {
+    updateProfile: (robotId, profile) => {
+      sendToHost({
+        type: 'UPDATE_PROFILE',
+        clientId: options.clientId,
+        robotId,
+        name: profile.name,
+        color: profile.color,
+        iconId: profile.iconId,
+      });
+    },
+    submitCommands: (robotId, round, turn, commands) => {
       sendToHost({
         type: 'SUBMIT_COMMANDS',
         clientId: options.clientId,
         robotId,
+        round,
         turn,
         commands: [...commands] as CommandQueue,
       });
     },
-    unlockCommands: (robotId, turn) => {
+    unlockCommands: (robotId, round, turn) => {
       sendToHost({
         type: 'UNLOCK_COMMANDS',
         clientId: options.clientId,
         robotId,
+        round,
         turn,
       });
     },
