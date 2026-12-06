@@ -43,8 +43,16 @@ Every register step resolves simultaneously using discrete grid integer math:
 
 ---
 
-## 4. Planned Incremental Mechanics (Milestones 3–6)
-- **Milestone 3 (Part Drafting & Weapons):** Private 1-of-3 seeded draft between rounds; 8–10 modular parts (Laser, Ramming Bumper, Shockwave, Proximity Mine, Grapple Hook, Side-Thruster, Turbo Dash, Energy Shield).
-- **Milestone 4 (Board Hazards & Damage Glitches):** Conveyors, pinball bumpers, rotating gears, floor lasers, plus optional Damage Glitches (taking damage scrambles or locks a register).
-- **Milestone 5 (Extra Modes & AI Bots):** Pure Elimination, King of the Party, Checkpoint Race, and deterministic AI fill-in bots.
-- **Milestone 6 (Theme/Sound Packs & Party Awards):** Additional swappable visual themes/sound packs, match superlatives (*Bully Bot*, *Pit Magnet*, *Untouchable*), and modding guide.
+## 4. Planned Incremental Mechanics & Backlog (Milestones 3–6)
+- **Milestone 3 (Randomly Drawn Add-On Components & Host Recovery):**
+  - **Randomly Drawn Part Drafting:** Between rounds, players privately draft 1 add-on component from a small random selection drawn deterministically via seeded PRNG (Laser, Ramming Bumper, Shockwave, Proximity Mine, Grapple Hook, Side-Thruster, Turbo Dash, Energy Shield).
+  - **Host Recovery & Live Controls:** Host tools to recover from WebRTC/broker hiccups (reopen signaling, hot-swap MQTT ↔ Nostr transport, recover active match state from `localStorage`), force-advance/skip stalled turns, adjust match state, and reassign/remove seats.
+- **Milestone 4 (Expanded Hazard Catalog & Damage Glitches):**
+  - **Board Hazards:** Conveyor belts, periodic flame throwers (activate every *X* turns with clear visual telegraphing), button-activated remote pistons (linked floor switch → piston tile pairs), lava pits, slippery ice floors (momentum slide), freezing gas blowers (freeze a robot for 1 turn), electromagnets (pull robots from a distance), pinball bumpers, and rotating gears.
+  - **Damage Glitches:** Optional glitch rule where taking damage locks or scrambles a command register.
+- **Milestone 5 (Level Editor, Extra Modes & AI Bots):**
+  - **Level Editor & Pre-Round Collaborative Hazard Placement:** Standalone custom map editor PLUS an optional pre-round party phase where players take turns placing hazards on the arena before each round—backed by automated playability/reachability checks so maps are never soft-locked.
+  - **Extra Modes & AI Bots:** Pure Elimination, King of the Party, Checkpoint Race, and deterministic AI fill-in bots.
+- **Milestone 6 (Hexagonal Maps, Theme/Sound Packs & Party Awards):**
+  - **Hexagonal Grid Boards:** Optional hex-grid maps with 6-directional movement and 60° rotations.
+  - **Polish & Modding:** Additional swappable visual themes/sound packs, match superlatives (*Bully Bot*, *Pit Magnet*, *Untouchable*), and modding guide.

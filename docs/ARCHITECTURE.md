@@ -61,3 +61,12 @@ Never hardcode mode names, arena layouts, theme colors, or audio synth logic ins
 - **Hash Verification:** Clients compute `resolveTurn()` locally and compare `finalHash === payload.expectedHash`. Any mismatch triggers `REQUEST_SNAPSHOT` for automatic self-healing.
 - **Sleep / Wake Recovery:** Clients send `PING`/`PONG` every 4s and monitor `visibilitychange` + `online`. On wake, if Host doesn't `PONG` within 1.8s, the client cleanly leaves and rejoins the Trystero room and re-sends `HELLO` with its saved `ownedSeatIds`.
 - **Multi-Tab Testing (`?device=`):** `storage.ts` appends an optional `?device=<id>` query suffix to `localStorage` keys and `room.ts` sets `identity: 'none'` so multiple tabs in one browser simulate independent devices cleanly.
+
+---
+
+## 5. Planned Extensibility Hooks (M3–M6 Backlog)
+
+- **Linked Hazard Triggers & Status Effects (M4):** `TileHazardDefinition` will support periodic turn cadence (`everyXTurns` for flame throwers), linked coordinate pairs (`button -> piston`), directional pull/slide resolution (`ice`, `electromagnet`, `conveyor`), and per-robot status effects (`frozenTurns` for freezing gas blowers).
+- **Map Playability Validator (`validateArenaPlayability`, M5):** Pure BFS/flood-fill validation in `src/engine/arenas/` verifying all spawn tiles sit on safe floor and remain mutually reachable before committing custom maps or player-placed pre-round hazards.
+- **Host Recovery & State Persistence (M3):** Host snapshots serialized to `localStorage` alongside hot-swappable transport reconnection (`mqtt` ↔ `nostr`) and Host admin overrides (force-resolve stalled turn, jump round/lobby, reassign or remove seats).
+- **Grid Topology Abstraction (`GridTopology`, M6):** Decouples neighbor, step-vector, and rotation math (`SquareGridTopology` 4-direction 90° vs `HexGridTopology` axial `(q, r)` 6-direction 60°) so hexagonal maps plug directly into the same deterministic turn pipeline.
