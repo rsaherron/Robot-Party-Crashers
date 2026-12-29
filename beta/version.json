@@ -1,8 +1,8 @@
 {
-  "version": "0.3.0",
+  "version": "0.3.1",
   "protocolVersion": 1,
   "simVersion": 4,
   "channel": "beta",
-  "buildSha": "87ce377",
-  "builtAt": "2026-12-29T03:50:57.054Z"
+  "buildSha": "1812e8d",
+  "builtAt": "2026-12-29T04:24:54.626Z"
 }
